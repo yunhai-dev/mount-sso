@@ -3,6 +3,11 @@
 //! The tool runs a loopback NFSv3 server backed by an S3 bucket and asks macOS to mount it
 //! through `mount_nfs`, so every process on the machine sees a normal directory tree.
 
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::process::CommandExt;
+use std::process::{Command as ProcessCommand, Stdio};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -97,6 +102,11 @@ struct MountArgs {
     /// of hiding them and refusing to create them.
     #[arg(long)]
     keep_macos_junk: bool,
+    /// Keep the mount running after the terminal closes.
+    #[arg(short = 'd', long)]
+    daemon: bool,
+    #[arg(long, hide = true)]
+    daemon_child: bool,
     /// Increase log verbosity.
     #[arg(short, long, action = clap::ArgAction::Count)]
     verbose: u8,
@@ -104,6 +114,11 @@ struct MountArgs {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::Mount(args) = &cli.command {
+        if args.daemon && !args.daemon_child {
+            return launch_daemon(args);
+        }
+    }
     let verbosity = match &cli.command {
         Command::Mount(args) => args.verbose,
         Command::Umount { .. } => 0,
@@ -120,6 +135,64 @@ fn main() -> Result<()> {
             Command::Umount { mount_point } => run_umount(mount_point).await,
         }
     })
+}
+
+fn launch_daemon(args: &MountArgs) -> Result<()> {
+    let mount_point = prepare_mount_point(&args.mount_point)?;
+    let log_dir = std::env::var_os("HOME").map(PathBuf::from)
+        .context("HOME is required for background mount logs")?
+        .join("Library/Caches/mount-sso");
+    std::fs::create_dir_all(&log_dir).context("creating the mount log directory")?;
+    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos();
+    let log_path = log_dir.join(format!("mount-{}-{timestamp}.log", std::process::id()));
+    let log = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+        .open(&log_path).with_context(|| format!("creating {}", log_path.display()))?;
+    let mut command = ProcessCommand::new(std::env::current_exe()?);
+    command.args(["mount", "--daemon-child"]).args(std::env::args_os().skip(2))
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log);
+    // SAFETY: the pre-exec callback only calls the async-signal-safe setsid syscall.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 { return Err(std::io::Error::last_os_error()); }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("starting the detached mount process")?;
+    let mut input = child.stdin.take().expect("piped stdin");
+    let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
+    let mut mounted = false;
+    let startup = (|| -> Result<()> {
+        let mut line = String::new();
+        output.read_line(&mut line)?;
+        let port = line.strip_prefix("ready ").context("daemon did not report readiness")?.trim_end().parse()?;
+        mount::mount_nfs(port, &mount_point, (args.dir_cache_ms / 1000).max(1), args.read_only)?;
+        mounted = true;
+        input.write_all(b"mounted\n")?;
+        line.clear();
+        output.read_line(&mut line)?;
+        if line != "running\n" { bail!("daemon did not acknowledge the mount"); }
+        Ok(())
+    })();
+    drop(input);
+    if let Err(err) = startup {
+        if mounted {
+            if let Err(unmount_err) = mount::unmount(&mount_point) {
+                bail!("{err:#}; rollback failed: {unmount_err:#}; log: {}", log_path.display());
+            }
+        }
+        child.wait().context("waiting for the failed mount process")?;
+        return Err(err).with_context(|| format!("background mount failed; log: {}", log_path.display()));
+    }
+    println!("mounted {} in background (PID {}); log: {}", mount_point.display(), child.id(), log_path.display());
+    Ok(())
+}
+
+fn wait_for_foreground_mount(port: u16) -> Result<bool> {
+    println!("ready {port}");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line == "mounted\n")
 }
 
 fn init_tracing(verbosity: u8) {
@@ -202,16 +275,38 @@ async fn run_mount(args: MountArgs) -> Result<()> {
         }
     });
 
-    let actimeo_secs = (args.dir_cache_ms / 1000).max(1);
-    let mount_point_for_mount = mount_point.clone();
+    let mut sigint = signal_stream(libc::SIGINT)?;
+    let mut sigterm = signal_stream(libc::SIGTERM)?;
+    let mut sighup = signal_stream(libc::SIGHUP)?;
     let read_only = args.read_only;
-    tokio::task::spawn_blocking(move || mount::mount_nfs(port, &mount_point_for_mount, actimeo_secs, read_only))
-        .await
-        .context("joining the mount task")??;
+    if args.daemon_child {
+        let confirmed = tokio::task::spawn_blocking(move || wait_for_foreground_mount(port)).await?;
+        if !matches!(confirmed, Ok(true)) {
+            if owned_cache_root { let _ = std::fs::remove_dir_all(&cache_root); }
+            confirmed?;
+            return Ok(());
+        }
+    } else {
+        let actimeo_secs = (args.dir_cache_ms / 1000).max(1);
+        let mount_point_for_mount = mount_point.clone();
+        tokio::task::spawn_blocking(move || mount::mount_nfs(port, &mount_point_for_mount, actimeo_secs, read_only))
+            .await
+            .context("joining the mount task")??;
+    }
 
     let state = StateFile::new(&mount_point);
     if let Err(err) = state.publish_pid() {
+        if args.daemon_child { return Err(err); }
         warn!("could not publish the mount state file: {err:#}");
+    }
+    if args.daemon_child {
+        let stdout = std::io::stdout().lock();
+        let mut reply = std::fs::File::from(stdout.as_fd().try_clone_to_owned()?);
+        // SAFETY: stdout and stderr are open; stderr is the private daemon log.
+        if unsafe { libc::dup2(libc::STDERR_FILENO, stdout.as_raw_fd()) } == -1 {
+            return Err(std::io::Error::last_os_error()).context("redirecting daemon stdout");
+        }
+        reply.write_all(b"running\n")?;
     }
     println!(
         "mounted s3://{}{} at {} (loopback NFSv3 on 127.0.0.1:{port}{})",
@@ -220,11 +315,11 @@ async fn run_mount(args: MountArgs) -> Result<()> {
         mount_point.display(),
         if read_only { ", read-only" } else { "" }
     );
-    info!("press Ctrl-C or run `mount-sso umount {}` to stop", mount_point.display());
-
-    let mut sigint = signal_stream(libc::SIGINT)?;
-    let mut sigterm = signal_stream(libc::SIGTERM)?;
-    let mut sighup = signal_stream(libc::SIGHUP)?;
+    if args.daemon_child {
+        info!("run `mount-sso umount {}` to stop", mount_point.display());
+    } else {
+        info!("press Ctrl-C or run `mount-sso umount {}` to stop", mount_point.display());
+    }
     // The mount listener reports both directions: `true` on mount, `false` on unmount.
     loop {
         tokio::select! {

@@ -73,6 +73,8 @@ mount-sso umount <挂载点>
 在前台运行，直到客户端卸载（Finder 推出、`umount` 或 `mount-sso umount`）或收到
 `SIGINT`/`SIGTERM`/`SIGHUP`，退出前会把尚未上传的内容写完。
 
+用 `mount-sso mount -d <挂载点> <目标>` 可在关闭终端后继续运行。需要 sudo 时仍在当前终端授权；挂载就绪后命令返回，并打印后台 PID 和日志路径。用 `mount-sso umount <挂载点>` 停止并查看最终上传结果。
+
 `--prefix` 与目标里的前缀等价：`s3://bucket/reports` 和 `s3://bucket --prefix reports`
 挂出来是同一棵树，两处写了不同的值会直接报错。
 
@@ -99,6 +101,7 @@ mount-sso umount <挂载点>
 | `--prefix <PREFIX>` | 无 | 作为挂载根暴露的 key 前缀 |
 | `--allow-http` | 关闭 | 允许 AWS 端点使用明文 HTTP |
 | `--read-only` | 关闭 | 只读挂载，所有写操作返回 `EROFS` |
+| `-d`、`--daemon` | 关闭 | 挂载成功后在后台运行 |
 | `--port <PORT>` | `0`（自动） | 回环 NFS 端口 |
 | `--dir-cache-ms <MS>` | `2000` | 目录后台刷新间隔（最小 100 ms），也用于设置内核属性缓存（按整秒计算，最小 1 秒） |
 | `--flush-ms <MS>` | `1000` | 写入空闲多久后上传（最小 50 ms） |

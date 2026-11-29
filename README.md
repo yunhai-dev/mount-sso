@@ -77,6 +77,11 @@ The daemon runs in the foreground until the client unmounts (Finder "Eject", `um
 `mount-sso umount`) or until it receives `SIGINT`/`SIGTERM`/`SIGHUP`; pending writes are
 uploaded before the mount goes away.
 
+Use `mount-sso mount -d <MOUNT_POINT> <TARGET>` to keep the mount running after closing
+the terminal. Any sudo prompt stays in the foreground. The command returns after the
+mount is ready and prints the daemon PID and log path. Stop it with
+`mount-sso umount <MOUNT_POINT>` to see the final upload result.
+
 `--prefix` is equivalent to a prefix in the target — `s3://bucket/reports` and
 `s3://bucket --prefix reports` expose the same tree, and conflicting values are rejected.
 
@@ -104,6 +109,7 @@ for the region is used.
 | `--prefix <PREFIX>` | – | Key prefix exposed as the mount root |
 | `--allow-http` | off | Permit plain HTTP for AWS endpoints |
 | `--read-only` | off | Mount read-only; every mutation returns `EROFS` |
+| `-d`, `--daemon` | off | Run in the background after mounting |
 | `--port <PORT>` | `0` (free port) | Loopback NFS port |
 | `--dir-cache-ms <MS>` | `2000` | Background directory refresh interval (minimum 100 ms); also sets the kernel attribute cache in whole seconds (minimum 1 s) |
 | `--flush-ms <MS>` | `1000` | Idle time after a write before the file is uploaded (minimum 50 ms) |
