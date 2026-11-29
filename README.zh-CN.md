@@ -8,13 +8,17 @@
 `cat`、`grep`、编辑器、`git` 和构建工具都能直接使用，不需要 macFUSE、内核扩展或任何
 签名授权。只监听回环接口，不对外暴露端口。
 
+### 快速上手
+
+加 `-d` 后，可以在同一个终端继续操作，关闭终端也不会停止挂载。若提示 sudo 密码，
+在当前终端输入即可。命令打印 PID 和日志路径后，挂载就绪。
+
 ```console
-$ mount-sso mount ~/mnt/bucket s3://my-bucket/reports \
+$ mount-sso mount -d ~/mnt/bucket s3://my-bucket/reports \
     --endpoint http://127.0.0.1:9000 \
     --access-key-id minio --secret-access-key minio-secret
 
-mounted s3://my-bucket/reports at /Users/me/mnt/bucket (loopback NFSv3 on 127.0.0.1:62000)
-INFO press Ctrl-C or run `mount-sso umount /Users/me/mnt/bucket` to stop
+mounted /Users/me/mnt/bucket in background (PID 12345); log: /Users/me/Library/Caches/mount-sso/mount-12344-1795969571218353000.log
 
 $ ls ~/mnt/bucket
 q3.pdf  summary.csv
@@ -23,6 +27,9 @@ region,revenue
 $ echo draft > ~/mnt/bucket/notes.txt     # 先写本地 staging，空闲后上传
 $ mount-sso umount ~/mnt/bucket
 ```
+
+`mount-sso umount` 会等待待上传的写入完成并报告结果。排查问题时可以去掉 `-d`，
+让进程和日志留在前台。
 
 ## 为什么用 NFSv3 而不是 FUSE
 

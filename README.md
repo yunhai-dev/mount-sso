@@ -9,13 +9,18 @@ so `ls`, `cat`, `grep`, editors, `git` and build tools work without a FUSE exten
 kernel module or an entitlement. Only the loopback interface is used; nothing is exposed
 to the network.
 
+### Quick start
+
+Use `-d` so you can work in the same terminal and close it without stopping the mount.
+Enter your sudo password if prompted. Once the command prints the PID and log path,
+the mount is ready.
+
 ```console
-$ mount-sso mount ~/mnt/bucket s3://my-bucket/reports \
+$ mount-sso mount -d ~/mnt/bucket s3://my-bucket/reports \
     --endpoint http://127.0.0.1:9000 \
     --access-key-id minio --secret-access-key minio-secret
 
-mounted s3://my-bucket/reports at /Users/me/mnt/bucket (loopback NFSv3 on 127.0.0.1:62000)
-INFO press Ctrl-C or run `mount-sso umount /Users/me/mnt/bucket` to stop
+mounted /Users/me/mnt/bucket in background (PID 12345); log: /Users/me/Library/Caches/mount-sso/mount-12344-1795969571218353000.log
 
 $ ls ~/mnt/bucket
 q3.pdf  summary.csv
@@ -24,6 +29,9 @@ region,revenue
 $ echo draft > ~/mnt/bucket/notes.txt     # staged, uploaded after --flush-ms
 $ mount-sso umount ~/mnt/bucket
 ```
+
+`mount-sso umount` waits for pending uploads and reports the result. Omit `-d` to
+keep the process and its logs in the foreground for troubleshooting.
 
 ## Why NFSv3 instead of FUSE
 
