@@ -105,7 +105,7 @@ for the region is used.
 | `--allow-http` | off | Permit plain HTTP for AWS endpoints |
 | `--read-only` | off | Mount read-only; every mutation returns `EROFS` |
 | `--port <PORT>` | `0` (free port) | Loopback NFS port |
-| `--dir-cache-ms <MS>` | `2000` | Directory listing TTL (minimum 100 ms); also sets the kernel attribute cache in whole seconds (minimum 1 s) |
+| `--dir-cache-ms <MS>` | `2000` | Background directory refresh interval (minimum 100 ms); also sets the kernel attribute cache in whole seconds (minimum 1 s) |
 | `--flush-ms <MS>` | `1000` | Idle time after a write before the file is uploaded (minimum 50 ms) |
 | `--cache-dir <DIR>` | fresh temp dir | Root for staged files and cached object contents; removed on exit unless given explicitly |
 | `--max-stage-mib <MIB>` | `4096` | Cap on staged (written but not yet uploaded) bytes on local disk |
@@ -154,7 +154,7 @@ Three layers keep a mounted tree from turning into one request per syscall:
 
 | Layer | Behaviour | Tunables |
 | --- | --- | --- |
-| Metadata | The first lookup or enumeration lists its directory; after the TTL the next lookup or enumeration refreshes its children's metadata together. Attribute reads use cached metadata without `HEAD`. Local changes update the affected entries immediately. | `--dir-cache-ms` |
+| Metadata | First access lists the directory; subsequent lookups, listings and attribute reads use memory. A background task refreshes loaded directories and keeps the last successful listing on errors. Local changes update the cache immediately. | `--dir-cache-ms` |
 | Read contents | The first read of an object up to the threshold downloads it whole and every later read is a local `pread` | `--prefetch-mib`, `--read-cache-mib`, `--read-cache-ms` |
 | Write contents | Writes go to a staging file and are uploaded after an idle period, on unmount, or before an operation that must observe the bytes | `--flush-ms`, `--max-stage-mib` |
 
@@ -216,7 +216,7 @@ default read cache) while driving the mounted tree:
 | `cat` a 16-byte file, first time | 1 × `HEAD` + 1 × `GetObject` |
 | `cat` the same file again | 0 |
 | three appends to one new file | 2 × `PUT` (empty object on create, content once after idle) |
-| object replaced by another client | picked up on the next attribute refresh: 1 × `HEAD` + 1 × `GetObject` |
+| object replaced by another client | detected by a background directory listing; reading changed content may require a new `GET` |
 | file larger than `--prefetch-mib` | 1 × ranged `GET` per MiB, no caching |
 | `mkdir` | 0 until a key lands inside |
 | `rmdir` | listings only (emptiness check); a directory is never a stored object |
@@ -250,8 +250,7 @@ local staging area, so they cost no request and no object.
 
 - **Not a POSIX filesystem.** There is no locking across hosts, no atomic rename, no
   symlinks, no hard links, and permissions/mtime do not persist.
-- **Eventual consistency is the bucket's.** A change made elsewhere is observed after
-  `--dir-cache-ms` (metadata) or `--read-cache-ms` (contents at most).
+- **External changes are eventual.** They become visible after a successful background refresh of the loaded directory; a slow or failed refresh leaves its last snapshot available.
 - **Writes are debounced.** Killing the process with `SIGKILL` (or a power loss) loses
   writes that were not uploaded yet; `SIGINT`/`SIGTERM`/unmount flush first.
 - **Local disk is required.** Staged writes are bounded by `--max-stage-mib`; uploaded

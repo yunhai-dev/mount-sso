@@ -108,6 +108,9 @@ struct State {
     by_id: HashMap<fileid3, Entry>,
     by_path: HashMap<String, fileid3>,
     dirs: HashMap<fileid3, DirListing>,
+    dir_loads: HashMap<fileid3, Arc<tokio::sync::Mutex<()>>>,
+    mutation_epoch: u64,
+    active_mutations: usize,
     /// Directories that exist only because `mkdir` created them this session.
     pending_dirs: HashSet<String>,
     /// Inodes whose content is authoritative in the staging file.
@@ -123,6 +126,9 @@ impl State {
             by_id: HashMap::new(),
             by_path: HashMap::new(),
             dirs: HashMap::new(),
+            dir_loads: HashMap::new(),
+            mutation_epoch: 0,
+            active_mutations: 0,
             pending_dirs: HashSet::new(),
             staged: HashSet::new(),
             local_only: HashSet::new(),
@@ -151,7 +157,10 @@ impl State {
         if let Some(&ino) = self.by_path.get(&path) {
             let staged = self.staged.contains(&ino);
             if let Some(entry) = self.by_id.get_mut(&ino) {
-                entry.kind = kind;
+                if !staged && entry.kind != kind {
+                    entry.kind = kind;
+                    entry.mode = if kind == Kind::Dir { DIR_MODE } else { FILE_MODE };
+                }
                 if !staged {
                     entry.size = match kind {
                         Kind::Dir => DIR_SIZE,
@@ -192,6 +201,7 @@ impl State {
         if let Some(entry) = self.by_id.remove(&ino) {
             self.by_path.remove(&entry.path);
             self.dirs.remove(&ino);
+            self.dir_loads.remove(&ino);
         }
         self.staged.remove(&ino);
         self.local_only.remove(&ino);
@@ -278,7 +288,7 @@ pub struct Config {
     pub uid: u32,
     pub gid: u32,
     pub read_only: bool,
-    /// How long directory listings are trusted before the next lookup or enumeration refreshes them.
+    /// Background refresh interval for loaded directories; zero disables polling.
     pub dir_ttl: Duration,
     /// Idle time after a write before its staging file is uploaded.
     pub flush_delay: Duration,
@@ -329,9 +339,28 @@ struct Inner {
     prefetch_gates: StdMutex<HashMap<fileid3, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+struct DirRefresher(tokio::task::JoinHandle<()>);
+
+impl Drop for DirRefresher {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Mutation<'a>(&'a Inner);
+
+impl Drop for Mutation<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().expect("state lock poisoned");
+        state.active_mutations -= 1;
+        state.mutation_epoch += 1;
+    }
+}
+
 #[derive(Clone)]
 pub struct S3Fs {
     inner: Arc<Inner>,
+    dir_refresher: Option<Arc<DirRefresher>>,
 }
 
 // ── helpers ─────────────────────────────────────────────────────────────
@@ -577,24 +606,88 @@ impl Inner {
         Ok(out)
     }
 
-    /// Refresh a directory's names and metadata together when its listing expires.
-    async fn refresh_dir(&self, ino: fileid3, rel: &str) -> Result<(), nfsstat3> {
-        if self.state.lock().expect("state lock poisoned").dirs.get(&ino)
-            .is_some_and(|listing| listing.fetched.elapsed() < self.cfg.dir_ttl)
-        {
-            return Ok(());
-        }
+    fn begin_mutation(&self) -> Mutation<'_> {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.mutation_epoch += 1;
+        state.active_mutations += 1;
+        Mutation(self)
+    }
 
+    /// Hot directories never wait for a remote request or for the cold-load gate.
+    async fn load_dir(&self, ino: fileid3) -> Result<(), nfsstat3> {
+        let gate = {
+            let mut state = self.state.lock().expect("state lock poisoned");
+            if state.dirs.contains_key(&ino) {
+                return Ok(());
+            }
+            let entry = state.by_id.get(&ino).ok_or(nfsstat3::NFS3ERR_STALE)?;
+            if entry.kind != Kind::Dir {
+                return Err(nfsstat3::NFS3ERR_NOTDIR);
+            }
+            state.dir_loads.entry(ino).or_default().clone()
+        };
+        let _guard = gate.lock().await;
+        loop {
+            let rel = {
+                let state = self.state.lock().expect("state lock poisoned");
+                if state.dirs.contains_key(&ino) {
+                    return Ok(());
+                }
+                state.by_id.get(&ino).ok_or(nfsstat3::NFS3ERR_STALE)?.path.clone()
+            };
+            if self.refresh_dir(ino, &rel, false).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn refresh_dirs(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(self.cfg.dir_ttl).await;
+            let dirs: Vec<_> = {
+                let state = self.state.lock().expect("state lock poisoned");
+                state.dirs.keys().copied().collect()
+            };
+            for ino in dirs {
+                let Ok(rel) = self.dir_path(ino) else { continue };
+                if let Err(err) = self.refresh_dir(ino, &rel, true).await {
+                    debug!(?err, "keeping cached directory after refresh failure: {rel}");
+                }
+            }
+        }
+    }
+
+    async fn refresh_dir(&self, ino: fileid3, rel: &str, background: bool) -> Result<bool, nfsstat3> {
+        let epoch = {
+            let state = self.state.lock().expect("state lock poisoned");
+            if background && (state.active_mutations != 0 || !state.dirs.contains_key(&ino)) {
+                return Ok(false);
+            }
+            state.mutation_epoch
+        };
         let children = self.list_children(rel).await?;
 
         let mut state = self.state.lock().expect("state lock poisoned");
+        // Never publish a snapshot that overlapped a local namespace or content mutation.
+        if state.by_id.get(&ino).is_none_or(|entry| entry.path != rel || entry.kind != Kind::Dir) {
+            return Err(nfsstat3::NFS3ERR_STALE);
+        }
+        if state.mutation_epoch != epoch || (background && state.active_mutations != 0) {
+            return Ok(false);
+        }
         let mut entries: Vec<(String, fileid3)> = Vec::with_capacity(children.len());
         for child in children {
             let child_rel = join_rel(rel, &child.name);
             if child.kind == Kind::Dir {
                 state.pending_dirs.remove(&child_rel);
             }
-            let child_ino = state.intern(child_rel, child.kind, child.size, child.mtime);
+            let child_ino = match state.by_path.get(&child_rel).copied() {
+                Some(id) if state.staged.contains(&id) || state.by_id.get(&id).is_some_and(|entry| {
+                    entry.kind == child.kind && entry.size == child.size
+                        && (child.mtime == 0 || entry.mtime == child.mtime)
+                }) => id,
+                _ => state.intern(child_rel, child.kind, child.size, child.mtime),
+            };
             entries.push((child.name, child_ino));
         }
         // Directories created via mkdir this session have no objects behind them.
@@ -635,7 +728,8 @@ impl Inner {
                 fetched: Instant::now(),
             },
         );
-        Ok(())
+        state.dir_loads.remove(&ino);
+        Ok(true)
     }
 
     /// Resolve a single relative path to its kind and metadata by talking to S3 directly.
@@ -881,6 +975,7 @@ impl Inner {
 
     /// Upload the staged content of `stage` if it is dirty.
     async fn flush_stage(&self, stage: Arc<Stage>) -> Result<bool> {
+        let _mutation = self.begin_mutation();
         let local_only = {
             let state = self.state.lock().expect("state lock poisoned");
             state.local_only.contains(&stage.ino)
@@ -1049,7 +1144,9 @@ impl S3Fs {
             prefetch_gates: StdMutex::new(HashMap::new()),
         });
         tokio::spawn(inner.clone().flusher());
-        Ok(Self { inner })
+        let dir_refresher = (!inner.cfg.dir_ttl.is_zero())
+            .then(|| Arc::new(DirRefresher(tokio::spawn(inner.clone().refresh_dirs()))));
+        Ok(Self { inner, dir_refresher })
     }
 
     /// Bytes currently held in the local read cache.
@@ -1062,6 +1159,9 @@ impl S3Fs {
     /// Call before tearing the mount down: the returned report is what the daemon publishes
     /// so `umount` can tell the user whether the last flush was complete.
     pub async fn shutdown(&self) -> FlushReport {
+        if let Some(refresher) = &self.dir_refresher {
+            refresher.0.abort();
+        }
         self.inner.flush_all().await
     }
 
@@ -1167,13 +1267,14 @@ impl NFSFileSystem for S3Fs {
         if name == "." {
             return Ok(dirid);
         }
-        let dir_rel = self.inner.dir_path(dirid)?;
         if name == ".." {
+            let dir_rel = self.inner.dir_path(dirid)?;
             if dir_rel.is_empty() {
                 return Ok(ROOT_INO);
             }
             let (parent, _) = split_parent(&dir_rel);
-            return Ok(self.inner.resolve_rel(parent).await?.0);
+            let state = self.inner.state.lock().expect("state lock poisoned");
+            return state.by_path.get(parent).copied().ok_or(nfsstat3::NFS3ERR_STALE);
         }
         if name.is_empty() || name.contains('/') {
             return Err(nfsstat3::NFS3ERR_INVAL);
@@ -1181,8 +1282,8 @@ impl NFSFileSystem for S3Fs {
         if self.inner.is_junk(name) {
             return Err(nfsstat3::NFS3ERR_NOENT);
         }
-        let rel = join_rel(&dir_rel, name);
         if self.inner.is_appledouble(name) {
+            let rel = join_rel(&self.inner.dir_path(dirid)?, name);
             // Invisible unless this mount is the one that created it; objects of that shape
             // left in the bucket stay hidden.
             let known = {
@@ -1192,7 +1293,7 @@ impl NFSFileSystem for S3Fs {
             return known.ok_or(nfsstat3::NFS3ERR_NOENT);
         }
 
-        self.inner.refresh_dir(dirid, &dir_rel).await?;
+        self.inner.load_dir(dirid).await?;
         let state = self.inner.state.lock().expect("state lock poisoned");
         let entries = &state.dirs.get(&dirid).ok_or(nfsstat3::NFS3ERR_STALE)?.entries;
         entries
@@ -1210,6 +1311,7 @@ impl NFSFileSystem for S3Fs {
         if self.inner.cfg.read_only {
             return Err(nfsstat3::NFS3ERR_ROFS);
         }
+        let _mutation = self.inner.begin_mutation();
         let entry = self.inner.entry(id)?;
         if entry.kind == Kind::Dir {
             // Only timestamps and permissions can be set on the synthetic directories.
@@ -1308,6 +1410,7 @@ impl NFSFileSystem for S3Fs {
         if entry.kind == Kind::Dir {
             return Err(nfsstat3::NFS3ERR_ISDIR);
         }
+        let _mutation = self.inner.begin_mutation();
         self.stage_and_write(id, offset, data).await
     }
 
@@ -1335,6 +1438,7 @@ impl NFSFileSystem for S3Fs {
             return Ok((ino, self.fattr(ino, &entry)));
         }
 
+        let _mutation = self.inner.begin_mutation();
         // UNCHECKED create on an existing file must not truncate: the client sends an
         // explicit SETATTR(size=0) when it wants O_TRUNC.
         let existing = if self.inner.listing_says_absent(dirid, name, &rel) {
@@ -1389,6 +1493,7 @@ impl NFSFileSystem for S3Fs {
             state.local_only.insert(ino);
             return Ok(ino);
         }
+        let _mutation = self.inner.begin_mutation();
         let key = self.inner.key(&rel);
         let options = PutOptions {
             mode: PutMode::Create,
@@ -1428,6 +1533,7 @@ impl NFSFileSystem for S3Fs {
         }
         let dir_rel = self.inner.dir_path(dirid)?;
         let rel = join_rel(&dir_rel, name);
+        let _mutation = self.inner.begin_mutation();
         if !self.inner.listing_says_absent(dirid, name, &rel) {
             self.ensure_name_free(&rel).await?;
         }
@@ -1474,6 +1580,7 @@ impl NFSFileSystem for S3Fs {
             }
             return Ok(());
         }
+        let _mutation = self.inner.begin_mutation();
         let (ino, entry) = self.inner.resolve_rel(&rel).await?;
 
         if entry.kind == Kind::Dir {
@@ -1546,16 +1653,16 @@ impl NFSFileSystem for S3Fs {
             let Some(ino) = state.by_path.remove(&from_rel) else {
                 return Err(nfsstat3::NFS3ERR_NOENT);
             };
-            if let Some(displaced) = state.by_path.insert(to_rel.clone(), ino) {
+            if let Some(&displaced) = state.by_path.get(&to_rel) {
                 state.forget(displaced);
             }
+            state.by_path.insert(to_rel.clone(), ino);
             if let Some(entry) = state.by_id.get_mut(&ino) {
                 entry.path = to_rel;
             }
-            state.dirs.remove(&from_dirid);
-            state.dirs.remove(&to_dirid);
             return Ok(());
         }
+        let _mutation = self.inner.begin_mutation();
         let (ino, entry) = self.inner.resolve_rel(&from_rel).await?;
         if entry.kind == Kind::Dir && (to_rel == from_rel || to_rel.starts_with(&format!("{from_rel}/"))) {
             return Err(nfsstat3::NFS3ERR_INVAL);
@@ -1640,8 +1747,7 @@ impl NFSFileSystem for S3Fs {
     }
 
     async fn readdir(&self, dirid: fileid3, start_after: fileid3, max_entries: usize) -> Result<ReadDirResult, nfsstat3> {
-        let dir_rel = self.inner.dir_path(dirid)?;
-        self.inner.refresh_dir(dirid, &dir_rel).await?;
+        self.inner.load_dir(dirid).await?;
         let state = self.inner.state.lock().expect("state lock poisoned");
         let entries = &state.dirs.get(&dirid).ok_or(nfsstat3::NFS3ERR_STALE)?.entries;
         let start = if start_after == 0 {

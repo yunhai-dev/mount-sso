@@ -25,7 +25,7 @@ fn config(read_only: bool, root_prefix: &str, staging: std::path::PathBuf) -> Co
         uid: 501,
         gid: 20,
         read_only,
-        // Zero means "always re-list", which keeps the assertions deterministic.
+        // Disable background polling except in tests that exercise external changes.
         dir_ttl: Duration::ZERO,
         flush_delay: Duration::from_millis(20),
         staging_dir: staging.join("staging"),
@@ -447,7 +447,9 @@ async fn directory_refresh_invalidates_handles_for_externally_deleted_objects() 
     let dir = tempfile::tempdir().unwrap();
     let staging = std::fs::canonicalize(dir.path()).unwrap().join("staging");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let fs = S3Fs::new(store.clone(), config(false, "", staging)).await.unwrap();
+    let mut cfg = config(false, "", staging);
+    cfg.dir_ttl = Duration::from_millis(20);
+    let fs = S3Fs::new(store.clone(), cfg).await.unwrap();
 
     store
         .put(&ObjPath::from("gone.txt"), PutPayload::from_static(b"x"))
@@ -457,8 +459,11 @@ async fn directory_refresh_invalidates_handles_for_externally_deleted_objects() 
     assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
 
     store.delete(&ObjPath::from("gone.txt")).await.unwrap();
-    assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
-    assert!(read_names(&fs, fs.root_dir()).await.is_empty());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !read_names(&fs, fs.root_dir()).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
     assert_eq!(err_code(fs.getattr(ino).await.unwrap_err()), nfsstat3::NFS3ERR_STALE as u32);
 }
 

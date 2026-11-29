@@ -28,6 +28,7 @@ struct Counts {
     list: AtomicUsize,
     copy: AtomicUsize,
     delete: AtomicUsize,
+    pause_listing: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 impl Counts {
@@ -83,7 +84,13 @@ impl ObjectStore for CountingStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&ObjPath>) -> StoreResult<ListResult> {
         self.counts.list_with_delimiter.fetch_add(1, Ordering::SeqCst);
-        self.inner.list_with_delimiter(prefix).await
+        let result = self.inner.list_with_delimiter(prefix).await;
+        let pause = self.counts.pause_listing.lock().unwrap().take();
+        if let Some((started, resume)) = pause {
+            started.notify_one();
+            resume.notified().await;
+        }
+        result
     }
 
     async fn copy_opts(&self, from: &ObjPath, to: &ObjPath, options: CopyOptions) -> StoreResult<()> {
@@ -236,23 +243,11 @@ async fn misses_against_a_warm_listing_are_answered_locally() {
         before[1].1,
         "a name absent from a fresh listing needs no probe"
     );
-
-    // Once the listing ages out, the same lookup goes to the store again.
-    let stale = fixture(Duration::ZERO).await;
-    stale.0.readdir(stale.0.root_dir(), 0, 64).await.unwrap();
-    let before = stale.1.snapshot();
-    assert_eq!(
-        stale.0.lookup(stale.0.root_dir(), &name("gone.txt")).await.unwrap_err() as u32,
-        nfsstat3::NFS3ERR_NOENT as u32
-    );
-    let after = stale.1.snapshot();
-    assert_eq!(after[2].1 - before[2].1, 1, "refresh the parent listing");
-    assert_eq!(after[1].1, before[1].1, "do not probe individual names");
 }
 
 #[tokio::test]
-async fn expired_file_attributes_stay_local_until_a_directory_refresh() {
-    let (fs, counts, _dir, store) = fixture(Duration::ZERO).await;
+async fn background_refresh_keeps_warm_metadata_available_and_preserves_local_changes() {
+    let (fs, counts, _dir, store) = fixture(Duration::from_millis(20)).await;
     let root = fs.root_dir();
     let a = ObjPath::from("a.txt");
     let b = ObjPath::from("b.txt");
@@ -265,19 +260,28 @@ async fn expired_file_attributes_stay_local_until_a_directory_refresh() {
     assert_eq!(after[2].1 - before[2].1, 1, "cold lookup lists the directory once");
     assert_eq!(after[1].1, before[1].1, "cold lookup needs no HEAD");
 
-    store.put(&a, PutPayload::from_static(b"updated")).await.unwrap();
-    store.put(&b, PutPayload::from_static(b"also updated")).await.unwrap();
-    let before = counts.snapshot();
-    assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
-    assert_eq!(counts.snapshot(), before, "GETATTR does not refresh expired metadata");
+    let started = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    *counts.pause_listing.lock().unwrap() = Some((started.clone(), resume.clone()));
+    tokio::time::timeout(Duration::from_secs(1), started.notified()).await.unwrap();
 
-    let listing = fs.readdir(root, 0, 64).await.unwrap();
-    assert_eq!(listing.entries[0].fileid, ino);
-    assert_eq!(fs.getattr(ino).await.unwrap().size, 7);
-    assert_eq!(fs.getattr(listing.entries[1].fileid).await.unwrap().size, 12);
-    let after = counts.snapshot();
-    assert_eq!(after[2].1 - before[2].1, 1, "one listing refreshes both files");
-    assert_eq!(after[1].1, before[1].1, "neither file needs a HEAD");
+    tokio::time::timeout(Duration::from_millis(100), async {
+        assert_eq!(fs.lookup(root, &name("a.txt")).await.unwrap(), ino);
+        assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
+        assert_eq!(fs.readdir(root, 0, 64).await.unwrap().entries.len(), 2);
+    }).await.unwrap();
+
+    fs.remove(root, &name("a.txt")).await.unwrap();
+    store.put(&b, PutPayload::from_static(b"also updated")).await.unwrap();
+    resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let listing = fs.readdir(root, 0, 64).await.unwrap();
+            assert_eq!(listing.entries.len(), 1, "the old snapshot must not restore the deleted file");
+            if listing.entries[0].attr.size == 12 { break; }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
 }
 
 #[tokio::test]

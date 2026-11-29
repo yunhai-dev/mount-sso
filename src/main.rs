@@ -71,7 +71,7 @@ struct MountArgs {
     /// Loopback NFS port (0 = pick a free port).
     #[arg(long, default_value_t = 0)]
     port: u16,
-    /// Directory listing cache lifetime in milliseconds; also controls kernel attribute caching.
+    /// Background directory refresh interval in milliseconds; also controls kernel attribute caching.
     #[arg(long, default_value_t = 2000)]
     dir_cache_ms: u64,
     /// Idle time after a write before it is uploaded, in milliseconds.
