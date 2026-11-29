@@ -46,7 +46,7 @@ macOS 自带 NFSv3 客户端，无需内核扩展、无需授权、无需安装 
 
 ## 安装
 
-预编译二进制（Apple silicon，macOS 11+）：
+把下面整段复制到终端，即可免 sudo 安装最新稳定版到 `~/.local/bin`。命令会按 Mac 架构选择压缩包，并在覆盖旧版前校验 SHA-256。目前 `v0.1.3` 只提供 Apple 芯片版；Intel Mac 需要使用新工作流发布的版本，或从源码构建。
 
 ```sh
 (
@@ -79,9 +79,7 @@ macOS 自带 NFSv3 客户端，无需内核扩展、无需授权、无需安装 
 )
 ```
 
-发布页同时提供 `SHA256SUMS`，可用 `shasum -a 256 -c SHA256SUMS` 校验。二进制未做公证，
-浏览器下载会带 quarantine 属性，首次运行被 Gatekeeper 拦下时执行
-`xattr -d com.apple.quarantine mount-sso` 即可（用 `curl` 或 Homebrew 安装不会带该属性）。
+如果安装后找不到 `mount-sso`，把 `export PATH="$HOME/.local/bin:$PATH"` 加到 `~/.zshrc`，再打开一个新终端。
 
 从源码构建：
 
@@ -90,7 +88,7 @@ $ cargo install --path .
 $ ./scripts/package-macos.sh    # 在 dist/ 下生成 tar.gz、zip 和 SHA256SUMS
 ```
 
-目前只构建 `aarch64-apple-darwin`。需要通用二进制时装上两个目标
+默认只构建当前宿主架构（可传 `TARGET=x86_64-apple-darwin` 交叉构建）；需要通用二进制时装上两个目标
 （`rustup target add x86_64-apple-darwin`），再用
 `lipo -create -output mount-sso target/{aarch64,x86_64}-apple-darwin/release/mount-sso` 合并。
 

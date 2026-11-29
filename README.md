@@ -49,7 +49,7 @@ the only privileged step is the `mount_nfs` call itself, which the tool wraps in
 
 ## Install
 
-Prebuilt binary (Apple silicon, macOS 11+):
+Paste this block into your terminal to install the latest stable release to `~/.local/bin` without sudo. It selects the macOS archive for your architecture and checks its SHA-256 before replacing an existing binary. The current `v0.1.3` release only has an Apple Silicon archive; Intel requires a release built by the new workflow or a source build.
 
 ```sh
 (
@@ -82,10 +82,7 @@ Prebuilt binary (Apple silicon, macOS 11+):
 )
 ```
 
-The release also publishes `SHA256SUMS`; verify with `shasum -a 256 -c SHA256SUMS`.
-The binary is not notarized, so a download through a browser picks up the quarantine
-attribute and Gatekeeper refuses the first run — `xattr -d com.apple.quarantine mount-sso`
-(or installing through `curl`/Homebrew, which do not set it) resolves that.
+If `mount-sso` is not found afterwards, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new terminal.
 
 From source:
 
@@ -94,7 +91,7 @@ $ cargo install --path .
 $ ./scripts/package-macos.sh    # tarball, zip and SHA256SUMS in dist/
 ```
 
-Only `aarch64-apple-darwin` is built here; for a universal binary install both targets
+By default `./scripts/package-macos.sh` builds only the host target (pass `TARGET=x86_64-apple-darwin` to cross-compile); for a universal binary install both targets
 (`rustup target add x86_64-apple-darwin`) and merge with
 `lipo -create -output mount-sso target/{aarch64,x86_64}-apple-darwin/release/mount-sso`.
 

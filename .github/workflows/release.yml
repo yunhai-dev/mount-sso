@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: macos-15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build and package macOS binary
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+
+          version="${TAG_NAME#v}"
+          pkg_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "$version" != "$pkg_version" ]; then
+            echo "::warning::Tag version ($version) does not match Cargo.toml version ($pkg_version)"
+          fi
+
+          cargo build --locked --release --bin mount-sso --target "$TARGET"
+
+          binary="target/$TARGET/release/mount-sso"
+          test -x "$binary"
+          file "$binary"
+
+          name="mount-sso-$version-$TARGET"
+          stage="dist/$name"
+          rm -rf dist
+          mkdir -p "$stage"
+          cp "$binary" "$stage/mount-sso"
+          cp README.md README.zh-CN.md LICENSE "$stage/"
+          chmod 755 "$stage/mount-sso"
+
+          COPYFILE_DISABLE=1 tar -czf "dist/$name.tar.gz" -C dist "$name"
+          (cd dist && zip -qXr "$name.zip" "$name")
+          rm -rf "$stage"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum mount-sso-*.tar.gz mount-sso-*.zip > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --clobber
+          else
+            flags=(--title "$TAG_NAME" --generate-notes --verify-tag)
+            if [[ "$TAG_NAME" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG_NAME" dist/* "${flags[@]}"
+          fi
