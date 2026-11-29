@@ -49,7 +49,7 @@ the only privileged step is the `mount_nfs` call itself, which the tool wraps in
 
 ## Install
 
-Paste this block into your terminal to install the latest stable release to `~/.local/bin` without sudo. It selects the macOS archive for your architecture and checks its SHA-256 before replacing an existing binary. The current `v0.1.3` release only has an Apple Silicon archive; Intel requires a release built by the new workflow or a source build.
+Paste this block into your terminal to install the latest stable release to `~/.local/bin` without sudo. It selects the macOS archive for your architecture and checks its SHA-256 before replacing an existing binary. Intel archives are available starting with `v0.1.4`.
 
 ```sh
 (
