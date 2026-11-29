@@ -95,8 +95,6 @@ struct Entry {
     mtime: u64,
     atime: u64,
     mode: u32,
-    /// When the S3 metadata backing this entry was last observed.
-    checked: Instant,
 }
 
 struct DirListing {
@@ -139,7 +137,6 @@ impl State {
                 mtime: now,
                 atime: now,
                 mode: DIR_MODE,
-                checked: Instant::now(),
             },
         );
         this.by_path.insert(String::new(), ROOT_INO);
@@ -155,7 +152,6 @@ impl State {
             let staged = self.staged.contains(&ino);
             if let Some(entry) = self.by_id.get_mut(&ino) {
                 entry.kind = kind;
-                entry.checked = Instant::now();
                 if !staged {
                     entry.size = match kind {
                         Kind::Dir => DIR_SIZE,
@@ -186,7 +182,6 @@ impl State {
                     Kind::Dir => DIR_MODE,
                     Kind::File => FILE_MODE,
                 },
-                checked: Instant::now(),
             },
         );
         self.by_path.insert(path, ino);
@@ -283,7 +278,7 @@ pub struct Config {
     pub uid: u32,
     pub gid: u32,
     pub read_only: bool,
-    /// How long S3 listings/attributes are trusted without re-fetching.
+    /// How long directory listings are trusted before the next lookup or enumeration refreshes them.
     pub dir_ttl: Duration,
     /// Idle time after a write before its staging file is uploaded.
     pub flush_delay: Duration,
@@ -506,7 +501,7 @@ impl Inner {
     ///
     /// Invalidating on every `create` would force the next lookup and create to probe the
     /// store, which costs two extra round trips per file during a bulk copy. The listing is
-    /// updated in place and its age reset, keeping it authoritative for local changes.
+    /// updated in place without delaying discovery of unrelated external changes.
     fn splice_dir_entry(&self, dir_ino: fileid3, remove: Option<&str>, add: Option<(&str, fileid3)>) {
         let mut state = self.state.lock().expect("state lock poisoned");
         let Some(listing) = state.dirs.get_mut(&dir_ino) else {
@@ -520,7 +515,6 @@ impl Inner {
             listing.entries.push((name.to_string(), ino));
             listing.entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         }
-        listing.fetched = Instant::now();
     }
 
     /// Fetch the direct children of `rel` from S3.
@@ -583,32 +577,25 @@ impl Inner {
         Ok(out)
     }
 
-    /// Directory contents as (name, inode), sorted by name.
-    ///
-    /// Serves from the listing cache unless it is stale or `force` is set.
-    async fn dir_entries(&self, ino: fileid3, rel: &str, force: bool) -> Result<Vec<(String, fileid3)>, nfsstat3> {
-        if !force {
-            let cached = {
-                let state = self.state.lock().expect("state lock poisoned");
-                state
-                    .dirs
-                    .get(&ino)
-                    .filter(|listing| listing.fetched.elapsed() < self.cfg.dir_ttl)
-                    .map(|listing| listing.entries.clone())
-            };
-            if let Some(entries) = cached {
-                return Ok(entries);
-            }
+    /// Refresh a directory's names and metadata together when its listing expires.
+    async fn refresh_dir(&self, ino: fileid3, rel: &str) -> Result<(), nfsstat3> {
+        if self.state.lock().expect("state lock poisoned").dirs.get(&ino)
+            .is_some_and(|listing| listing.fetched.elapsed() < self.cfg.dir_ttl)
+        {
+            return Ok(());
         }
 
         let children = self.list_children(rel).await?;
 
         let mut state = self.state.lock().expect("state lock poisoned");
         let mut entries: Vec<(String, fileid3)> = Vec::with_capacity(children.len());
-        for child in &children {
+        for child in children {
             let child_rel = join_rel(rel, &child.name);
+            if child.kind == Kind::Dir {
+                state.pending_dirs.remove(&child_rel);
+            }
             let child_ino = state.intern(child_rel, child.kind, child.size, child.mtime);
-            entries.push((child.name.clone(), child_ino));
+            entries.push((child.name, child_ino));
         }
         // Directories created via mkdir this session have no objects behind them.
         let pending: Vec<String> = state
@@ -626,14 +613,29 @@ impl Inner {
             }
         }
         entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        if let Some(previous) = state.dirs.remove(&ino) {
+            let listed = entries.len();
+            for (name, child_ino) in previous.entries {
+                if entries[..listed].binary_search_by(|(current, _)| current.cmp(&name)).is_err() {
+                    if state.staged.contains(&child_ino) {
+                        entries.push((name, child_ino));
+                    } else {
+                        state.forget(child_ino);
+                    }
+                }
+            }
+            if entries.len() != listed {
+                entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
         state.dirs.insert(
             ino,
             DirListing {
-                entries: entries.clone(),
+                entries,
                 fetched: Instant::now(),
             },
         );
-        Ok(entries)
+        Ok(())
     }
 
     /// Resolve a single relative path to its kind and metadata by talking to S3 directly.
@@ -918,7 +920,6 @@ impl Inner {
             if let Some(entry) = state.by_id.get_mut(&stage.ino) {
                 entry.size = len;
                 entry.mtime = now_secs();
-                entry.checked = Instant::now();
             }
             debug!("uploaded inode {} to {key} ({len} bytes)", stage.ino);
         }
@@ -1085,7 +1086,6 @@ impl S3Fs {
         if let Some(entry) = state.by_id.get_mut(&ino) {
             entry.size = len;
             entry.mtime = now_secs();
-            entry.checked = Instant::now();
             return Ok(fattr_of(ino, entry, self.inner.cfg.uid, self.inner.cfg.gid));
         }
         Err(nfsstat3::NFS3ERR_STALE)
@@ -1125,7 +1125,6 @@ impl S3Fs {
         if let Some(entry) = state.by_id.get_mut(&ino) {
             entry.size = new_size;
             entry.mtime = now_secs();
-            entry.checked = Instant::now();
         }
         Ok(())
     }
@@ -1193,71 +1192,17 @@ impl NFSFileSystem for S3Fs {
             return known.ok_or(nfsstat3::NFS3ERR_NOENT);
         }
 
-        // Cheap path: the parent's cached listing already knows the name.
-        let cached_hit = {
-            let state = self.inner.state.lock().expect("state lock poisoned");
-            state.dirs.get(&dirid).and_then(|listing| {
-                let fresh = listing.fetched.elapsed() < self.inner.cfg.dir_ttl;
-                fresh
-                    .then(|| listing.entries.iter().find(|(entry, _)| entry == name).map(|(_, ino)| *ino))
-                    .flatten()
-            })
-        };
-        if let Some(ino) = cached_hit {
-            return Ok(ino);
-        }
-        if self.inner.listing_says_absent(dirid, name, &rel) {
-            return Err(nfsstat3::NFS3ERR_NOENT);
-        }
-
-        let (ino, entry) = self.inner.resolve_rel(&rel).await?;
-        // Keep any cached listing consistent with the freshly resolved name.
-        let mut state = self.inner.state.lock().expect("state lock poisoned");
-        if entry.kind == Kind::Dir {
-            state.pending_dirs.remove(&rel);
-        }
-        if let Some(listing) = state.dirs.get_mut(&dirid) {
-            let known = listing.entries.iter().any(|(entry, _)| entry == name);
-            if !known {
-                listing.entries.push((name.to_string(), ino));
-                listing
-                    .entries
-                    .sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            }
-        }
-        Ok(ino)
+        self.inner.refresh_dir(dirid, &dir_rel).await?;
+        let state = self.inner.state.lock().expect("state lock poisoned");
+        let entries = &state.dirs.get(&dirid).ok_or(nfsstat3::NFS3ERR_STALE)?.entries;
+        entries
+            .binary_search_by(|(entry, _)| entry.as_str().cmp(name))
+            .map(|index| entries[index].1)
+            .map_err(|_| nfsstat3::NFS3ERR_NOENT)
     }
 
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
-        let mut entry = self.inner.entry(id)?;
-        let (staged, local_only) = {
-            let state = self.inner.state.lock().expect("state lock poisoned");
-            (state.staged.contains(&id), state.local_only.contains(&id))
-        };
-        if entry.kind == Kind::File
-            && !staged
-            && !local_only
-            && entry.checked.elapsed() >= self.inner.cfg.dir_ttl
-        {
-            match self.inner.store.head(&self.inner.key(&entry.path)).await {
-                Ok(meta) => {
-                    entry.size = meta.size;
-                    entry.mtime = meta.last_modified.timestamp().max(0) as u64;
-                    entry.checked = Instant::now();
-                    let mut state = self.inner.state.lock().expect("state lock poisoned");
-                    if let Some(cached) = state.by_id.get_mut(&id) {
-                        cached.size = entry.size;
-                        cached.mtime = entry.mtime;
-                        cached.checked = entry.checked;
-                    }
-                }
-                Err(ObjectStoreError::NotFound { .. }) => return Err(nfsstat3::NFS3ERR_NOENT),
-                Err(err) => {
-                    debug!("getattr refresh for {} failed: {err}", entry.path);
-                    entry.checked = Instant::now();
-                }
-            }
-        }
+        let entry = self.inner.entry(id)?;
         Ok(self.fattr(id, &entry))
     }
 
@@ -1292,7 +1237,6 @@ impl NFSFileSystem for S3Fs {
                 set_atime::SET_TO_CLIENT_TIME(time) => entry.atime = time.seconds as u64,
                 set_atime::DONT_CHANGE => {}
             }
-            entry.checked = Instant::now();
             return Ok(fattr_of(id, entry, self.inner.cfg.uid, self.inner.cfg.gid));
         }
         Err(nfsstat3::NFS3ERR_STALE)
@@ -1697,7 +1641,9 @@ impl NFSFileSystem for S3Fs {
 
     async fn readdir(&self, dirid: fileid3, start_after: fileid3, max_entries: usize) -> Result<ReadDirResult, nfsstat3> {
         let dir_rel = self.inner.dir_path(dirid)?;
-        let entries = self.inner.dir_entries(dirid, &dir_rel, false).await?;
+        self.inner.refresh_dir(dirid, &dir_rel).await?;
+        let state = self.inner.state.lock().expect("state lock poisoned");
+        let entries = &state.dirs.get(&dirid).ok_or(nfsstat3::NFS3ERR_STALE)?.entries;
         let start = if start_after == 0 {
             0
         } else {
@@ -1709,7 +1655,6 @@ impl NFSFileSystem for S3Fs {
         };
         let limit = max_entries.max(1);
         let slice = &entries[std::cmp::min(start, entries.len())..];
-        let state = self.inner.state.lock().expect("state lock poisoned");
         let mut result = ReadDirResult {
             entries: Vec::with_capacity(std::cmp::min(slice.len(), limit)),
             end: false,

@@ -139,12 +139,11 @@ async fn fixture(ttl: Duration) -> (S3Fs, Arc<Counts>, tempfile::TempDir, Arc<dy
 
 #[tokio::test]
 async fn repeated_readdir_within_the_ttl_lists_once() {
-    let (fs, counts, _dir, _store) = fixture(Duration::from_secs(60)).await;
+    let (fs, counts, _dir, store) = fixture(Duration::from_secs(60)).await;
     let root = fs.root_dir();
     for key in ["a.txt", "b.txt", "dir/c.txt"] {
-        fs_dir_put(&fs, key).await;
+        store.put(&ObjPath::from(key), PutPayload::new()).await.unwrap();
     }
-    // Seeding probes the store; measure only the syscall-shaped operations below.
     let before = counts.snapshot();
     fs.readdir(root, 0, 64).await.unwrap();
     fs.readdir(root, 0, 64).await.unwrap();
@@ -219,22 +218,6 @@ async fn reads_are_ranged_and_served_from_staging_after_write() {
     assert_eq!(counts.snapshot()[1].1, before[1].1, "reads of staged data stay local");
 }
 
-async fn fs_dir_put(fs: &S3Fs, key: &str) {
-    // Reach the backing store through the filesystem's own create path is not possible
-    // for arbitrary keys, so seed via readdir's view: create the parents first.
-    let mut dir = fs.root_dir();
-    let parts: Vec<&str> = key.split('/').collect();
-    for component in &parts[..parts.len() - 1] {
-        dir = match fs.lookup(dir, &name(component)).await {
-            Ok(ino) => ino,
-            Err(_) => fs.mkdir(dir, &name(component)).await.unwrap().0,
-        };
-    }
-    fs.create(dir, &name(parts[parts.len() - 1]), sattr3::default())
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 async fn misses_against_a_warm_listing_are_answered_locally() {
     let (fs, counts, _dir, store) = fixture(Duration::from_secs(60)).await;
@@ -255,18 +238,46 @@ async fn misses_against_a_warm_listing_are_answered_locally() {
     );
 
     // Once the listing ages out, the same lookup goes to the store again.
-    let stale = fixture(Duration::from_millis(1)).await;
+    let stale = fixture(Duration::ZERO).await;
     stale.0.readdir(stale.0.root_dir(), 0, 64).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(5)).await;
     let before = stale.1.snapshot();
     assert_eq!(
         stale.0.lookup(stale.0.root_dir(), &name("gone.txt")).await.unwrap_err() as u32,
         nfsstat3::NFS3ERR_NOENT as u32
     );
-    assert!(
-        stale.1.snapshot()[1].1 > before[1].1,
-        "an expired listing must be re-checked against the store"
-    );
+    let after = stale.1.snapshot();
+    assert_eq!(after[2].1 - before[2].1, 1, "refresh the parent listing");
+    assert_eq!(after[1].1, before[1].1, "do not probe individual names");
+}
+
+#[tokio::test]
+async fn expired_file_attributes_stay_local_until_a_directory_refresh() {
+    let (fs, counts, _dir, store) = fixture(Duration::ZERO).await;
+    let root = fs.root_dir();
+    let a = ObjPath::from("a.txt");
+    let b = ObjPath::from("b.txt");
+    for key in [&a, &b] {
+        store.put(key, PutPayload::from_static(b"x")).await.unwrap();
+    }
+    let before = counts.snapshot();
+    let ino = fs.lookup(root, &name("a.txt")).await.unwrap();
+    let after = counts.snapshot();
+    assert_eq!(after[2].1 - before[2].1, 1, "cold lookup lists the directory once");
+    assert_eq!(after[1].1, before[1].1, "cold lookup needs no HEAD");
+
+    store.put(&a, PutPayload::from_static(b"updated")).await.unwrap();
+    store.put(&b, PutPayload::from_static(b"also updated")).await.unwrap();
+    let before = counts.snapshot();
+    assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
+    assert_eq!(counts.snapshot(), before, "GETATTR does not refresh expired metadata");
+
+    let listing = fs.readdir(root, 0, 64).await.unwrap();
+    assert_eq!(listing.entries[0].fileid, ino);
+    assert_eq!(fs.getattr(ino).await.unwrap().size, 7);
+    assert_eq!(fs.getattr(listing.entries[1].fileid).await.unwrap().size, 12);
+    let after = counts.snapshot();
+    assert_eq!(after[2].1 - before[2].1, 1, "one listing refreshes both files");
+    assert_eq!(after[1].1, before[1].1, "neither file needs a HEAD");
 }
 
 #[tokio::test]

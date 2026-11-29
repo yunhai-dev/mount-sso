@@ -105,7 +105,7 @@ for the region is used.
 | `--allow-http` | off | Permit plain HTTP for AWS endpoints |
 | `--read-only` | off | Mount read-only; every mutation returns `EROFS` |
 | `--port <PORT>` | `0` (free port) | Loopback NFS port |
-| `--dir-cache-ms <MS>` | `2000` | Directory listing / attribute cache TTL; also sets the kernel's `actimeo` (minimum 100 ms) |
+| `--dir-cache-ms <MS>` | `2000` | Directory listing TTL (minimum 100 ms); also sets the kernel attribute cache in whole seconds (minimum 1 s) |
 | `--flush-ms <MS>` | `1000` | Idle time after a write before the file is uploaded (minimum 50 ms) |
 | `--cache-dir <DIR>` | fresh temp dir | Root for staged files and cached object contents; removed on exit unless given explicitly |
 | `--max-stage-mib <MIB>` | `4096` | Cap on staged (written but not yet uploaded) bytes on local disk |
@@ -154,7 +154,7 @@ Three layers keep a mounted tree from turning into one request per syscall:
 
 | Layer | Behaviour | Tunables |
 | --- | --- | --- |
-| Metadata | Listings and attributes are served from memory; a file's size/mtime is re-checked with `HEAD` after the TTL | `--dir-cache-ms` |
+| Metadata | The first lookup or enumeration lists its directory; after the TTL the next lookup or enumeration refreshes its children's metadata together. Attribute reads use cached metadata without `HEAD`. Local changes update the affected entries immediately. | `--dir-cache-ms` |
 | Read contents | The first read of an object up to the threshold downloads it whole and every later read is a local `pread` | `--prefetch-mib`, `--read-cache-mib`, `--read-cache-ms` |
 | Write contents | Writes go to a staging file and are uploaded after an idle period, on unmount, or before an operation that must observe the bytes | `--flush-ms`, `--max-stage-mib` |
 

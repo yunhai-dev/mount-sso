@@ -443,13 +443,11 @@ async fn fsinfo_describes_the_export() {
 }
 
 #[tokio::test]
-async fn deleted_objects_report_noent_after_the_cache_expires() {
+async fn directory_refresh_invalidates_handles_for_externally_deleted_objects() {
     let dir = tempfile::tempdir().unwrap();
     let staging = std::fs::canonicalize(dir.path()).unwrap().join("staging");
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let mut cfg = config(false, "", staging);
-    cfg.dir_ttl = Duration::from_millis(1);
-    let fs = S3Fs::new(store.clone(), cfg).await.unwrap();
+    let fs = S3Fs::new(store.clone(), config(false, "", staging)).await.unwrap();
 
     store
         .put(&ObjPath::from("gone.txt"), PutPayload::from_static(b"x"))
@@ -459,8 +457,9 @@ async fn deleted_objects_report_noent_after_the_cache_expires() {
     assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
 
     store.delete(&ObjPath::from("gone.txt")).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(err_code(fs.getattr(ino).await.unwrap_err()), nfsstat3::NFS3ERR_NOENT as u32);
+    assert_eq!(fs.getattr(ino).await.unwrap().size, 1);
+    assert!(read_names(&fs, fs.root_dir()).await.is_empty());
+    assert_eq!(err_code(fs.getattr(ino).await.unwrap_err()), nfsstat3::NFS3ERR_STALE as u32);
 }
 
 #[tokio::test]

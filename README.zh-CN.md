@@ -100,7 +100,7 @@ mount-sso umount <挂载点>
 | `--allow-http` | 关闭 | 允许 AWS 端点使用明文 HTTP |
 | `--read-only` | 关闭 | 只读挂载，所有写操作返回 `EROFS` |
 | `--port <PORT>` | `0`（自动） | 回环 NFS 端口 |
-| `--dir-cache-ms <MS>` | `2000` | 目录列表/属性缓存时长，同时作为内核 `actimeo`（最小 100 ms） |
+| `--dir-cache-ms <MS>` | `2000` | 目录列表缓存时长（最小 100 ms），也用于设置内核属性缓存（按整秒计算，最小 1 秒） |
 | `--flush-ms <MS>` | `1000` | 写入空闲多久后上传（最小 50 ms） |
 | `--cache-dir <DIR>` | 临时目录（退出即删） | staging 与读缓存的根目录 |
 | `--max-stage-mib <MIB>` | `4096` | 本地暂存（已写未传）字节上限 |
@@ -142,7 +142,7 @@ mount-sso umount <挂载点>
 
 | 层 | 行为 | 可调项 |
 | --- | --- | --- |
-| 元数据 | 目录列表与属性走内存；过期后用 `HEAD` 复核文件大小/mtime | `--dir-cache-ms` |
+| 元数据 | 首次查找或枚举时读取所在目录；过期后，下次查找或枚举会一起刷新目录下的元数据。读取属性只走内存，不逐文件发 `HEAD`；本挂载的修改立即更新对应条目。 | `--dir-cache-ms` |
 | 读内容 | 不超过阈值的对象首次读整份下载，之后全是本地 `pread` | `--prefetch-mib`、`--read-cache-mib`、`--read-cache-ms` |
 | 写内容 | 写入先落 staging，空闲一段时间后上传；卸载前、以及需要看到数据的操作前也会上传 | `--flush-ms`、`--max-stage-mib` |
 
